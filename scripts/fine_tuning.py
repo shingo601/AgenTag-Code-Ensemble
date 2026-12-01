@@ -1,0 +1,217 @@
+# scripts/finetune_codebert.py
+#
+# 1 foldで学習と検証
+# python scripts/finetune_codebert.py
+#
+# 全5 foldで学習・検証・テスト
+# python scripts/finetune_codebert.py --evaluate
+
+import argparse
+from copy import deepcopy
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.data import DataLoader, Subset, TensorDataset
+from transformers import AutoModel, AutoTokenizer
+
+from code_ensemble import (
+    ENCODERS,
+    MAX_LENGTH,
+    f1_metrics,
+    load_code_prs,
+    repository_folds,
+)
+from shared.common import AGENTS, SEED
+
+
+class CodeBERTClassifier(nn.Module):
+    def __init__(self, model_id, revision):
+        super().__init__()
+        self.backbone = AutoModel.from_pretrained(
+            model_id, revision=revision, use_safetensors=False
+        )
+        self.classifier = nn.Linear(self.backbone.config.hidden_size, len(AGENTS))
+
+    def forward(self, input_ids, attention_mask):
+        hidden = self.backbone(
+            input_ids=input_ids, attention_mask=attention_mask
+        ).last_hidden_state
+
+        # 現行の埋め込み処理と同じ平均プーリングとL2正規化。
+        mask = attention_mask.unsqueeze(-1)
+        pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+        return self.classifier(F.normalize(pooled, dim=1))
+
+
+@torch.no_grad()
+def evaluate(model, loader, device):
+    model.eval()
+    targets = []
+    predictions = []
+
+    for input_ids, attention_mask, labels in loader:
+        logits = model(input_ids.to(device), attention_mask.to(device))
+        targets.append(labels)
+        predictions.append(logits.argmax(dim=1).cpu())
+
+    return f1_metrics(
+        torch.cat(targets).numpy(),
+        torch.cat(predictions).numpy(),
+    )
+
+
+def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_lr=None):
+    model.backbone.requires_grad_(False)
+    parameter_groups = [{"params": model.classifier.parameters(), "lr": head_lr}]
+
+    if encoder_lr is not None:
+        last_two_layers = model.backbone.encoder.layer[-2:]
+        last_two_layers.requires_grad_(True)
+        parameter_groups.append(
+            {"params": last_two_layers.parameters(), "lr": encoder_lr}
+        )
+
+    optimizer = torch.optim.AdamW(parameter_groups)
+    train_loader = DataLoader(
+        train_data,
+        batch_size=batch_size,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(SEED),
+    )
+    trainable = {
+        name: parameter
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+    }
+
+    best_f1 = float("-inf")
+    best_weights = {}
+    epochs_without_improvement = 0
+
+    for epoch in range(1, 6):
+        model.train()
+
+        # 両条件でCodeBERTのドロップアウトを無効にする。
+        # 重みを更新する層はrequires_gradで指定する。
+        model.backbone.eval()
+
+        for input_ids, attention_mask, labels in train_loader:
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(input_ids.to(device), attention_mask.to(device))
+            loss = F.cross_entropy(logits, labels.to(device))
+            loss.backward()
+            optimizer.step()
+
+        val_f1 = evaluate(model, val_loader, device)["macro_f1"]
+        print(f"  epoch {epoch} | validation macro-F1 {val_f1:.4f}")
+
+        if val_f1 > best_f1:
+            best_f1 = val_f1
+            # 検証スコアが最良だった時点の重みをCPUメモリに保存する。
+            best_weights = {
+                name: parameter.detach().cpu().clone()
+                for name, parameter in trainable.items()
+            }
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+            if epochs_without_improvement == 2:
+                break
+
+    with torch.no_grad():
+        for name, parameter in trainable.items():
+            parameter.copy_(best_weights[name])
+
+    return best_f1
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--evaluate", action="store_true")
+    parser.add_argument("--batch-size", type=int, default=8)
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device {device}")
+
+    prs, _ = load_code_prs(max_per_agent=2500)
+    y = pd.Categorical(prs["agent"], categories=AGENTS).codes.astype(np.int64)
+    splits, split_seed = repository_folds(prs, y, n_splits=5)
+    print(f"PRs {len(prs):,} | split seed {split_seed}")
+
+    model_id, revision = ENCODERS["CodeBERT"]
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
+    tokens = tokenizer(
+        prs["code"].tolist(),
+        padding="max_length",
+        truncation=True,
+        max_length=MAX_LENGTH,
+        return_tensors="pt",
+    )
+    dataset = TensorDataset(
+        tokens["input_ids"], tokens["attention_mask"], torch.from_numpy(y)
+    )
+
+    fold_deltas = []
+    run_splits = splits if args.evaluate else splits[:1]
+
+    for fold_idx, (outer_train, outer_test) in enumerate(run_splits):
+        torch.manual_seed(SEED)
+
+        # 訓練側の4組のうち1組を検証に使う。残り3組で学習する。
+        val_idx = splits[(fold_idx + 1) % len(splits)][1]
+        train_idx = np.setdiff1d(outer_train, val_idx)
+        train_data = Subset(dataset, train_idx.tolist())
+        val_loader = DataLoader(
+            Subset(dataset, val_idx.tolist()), batch_size=args.batch_size
+        )
+
+        print(f"\nFold {fold_idx + 1} | train {len(train_idx)} | val {len(val_idx)}")
+        model = CodeBERTClassifier(model_id, revision).to(device)
+
+        print("第1段階 | 分類器だけを学習")
+        fit(model, train_data, val_loader, device, args.batch_size, head_lr=3e-4)
+        initial_head = deepcopy(model.classifier.state_dict())
+
+        if args.evaluate:
+            test_loader = DataLoader(
+                Subset(dataset, outer_test.tolist()), batch_size=args.batch_size
+            )
+
+        test_scores = {}
+        for name, encoder_lr in (("A 固定", None), ("B 末尾2層を更新", 1e-5)):
+            # AとBは第1段階で選んだ同じ分類器から始める。
+            model.classifier.load_state_dict(initial_head)
+            print(f"第2段階 | {name}")
+            best_val = fit(
+                model,
+                train_data,
+                val_loader,
+                device,
+                args.batch_size,
+                head_lr=1e-4,
+                encoder_lr=encoder_lr,
+            )
+            print(f"  best validation macro-F1 {best_val:.4f}")
+
+            if args.evaluate:
+                test_scores[name] = evaluate(model, test_loader, device)
+                print(f"  test metrics {test_scores[name]}")
+
+        if args.evaluate:
+            delta = (
+                test_scores["B 末尾2層を更新"]["macro_f1"]
+                - test_scores["A 固定"]["macro_f1"]
+            )
+            fold_deltas.append(delta)
+            print(f"  test macro-F1差（B − A）{delta:+.4f}")
+
+    if fold_deltas:
+        print(f"\n5 foldの平均macro-F1差（B − A）{np.mean(fold_deltas):+.4f}")
+
+
+if __name__ == "__main__":
+    main()

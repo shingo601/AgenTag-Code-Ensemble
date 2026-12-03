@@ -22,9 +22,8 @@ https://arxiv.org/html/2608.00966v1
 - `data/pr_commit_details.parquet`
 - `results/extracted_features.csv`
 
-データセットはファイルサージが大きいため、リポジトリに登録しませんでした。
-ローカル環境に入力データを用意するか、また元の研究のReplication Package：https://figshare.com/s/6c4fb60ba3f5abf1ffdf?
-から習得してください。
+データセットはファイルサイズが大きいのか、変な圧縮ファイルに変換されたせいか、リポジトリに登録しませんでした。
+データは元の研究のReplication Package：https://figshare.com/s/6c4fb60ba3f5abf1ffdf?から習得してください。
 
 <!--
 

@@ -10,6 +10,18 @@ https://arxiv.org/html/2608.00966v1
 実行した結果としては先行研究の重み付きF1スコアは0.558に対して、アンサンブル学習機をかけたものでは0.645のスコアまで上げることが確認できた。
 
 
+##先行研究からの利用部分
+
+本研究では、AgenTagのReplication Packageに含まれる実験実証を参照し、データの前処理、特徴量の生成や、対象学習、評価処理の一部を再利用しています。
+
+shared/common.pyは、先行研究に由来する関数や実装が含んでいます。
+
+
+- 原著者：Taher A. Ghaleb
+- 論文：[AgenTag (2026)](https://arxiv.org/abs/2608.00966)
+- ソースコード・データ：[AgenTag Replication Package (Figshare)](https://figshare.com/s/6c4fb60ba3f5abf1ffdf)
+
+
 ## スクリプト
 
 - `scripts/code_ensemble.py`: AIDevデータセットを用いて、MiniLM、CodeBERT、GraphCodeBERTのアンサンブルを評価
@@ -48,3 +60,22 @@ The models are downloaded from Hugging Face on first use. Results are written
 to `results/code_ensemble/<timestamp>/` by default.
 
 -->
+
+
+## 参考文献（References）
+
+[1] T. A. Ghaleb,
+"AgenTag: Attribution of AI Coding Agents from Behavioral Fingerprints,"
+arXiv:2608.00966, 2026.
+https://arxiv.org/abs/2608.00966
+
+[2] T. A. Ghaleb,
+"AgenTag: Attribution of AI Coding Agents from Behavioral Fingerprints
+(Replication Package)," Figshare, 2026.
+https://figshare.com/s/6c4fb60ba3f5abf1ffdf
+
+[3] H. Li, H. Zhang, and A. E. Hassan,
+"The Rise of AI Teammates in Software Engineering (SE) 3.0:
+How Autonomous Coding Agents Are Reshaping Software Engineering,"
+arXiv:2507.15003, 2025.
+https://arxiv.org/abs/2507.15003

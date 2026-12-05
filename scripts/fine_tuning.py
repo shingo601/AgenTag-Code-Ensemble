@@ -45,9 +45,8 @@ class CodeBERTClassifier(nn.Module):
         pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
         return self.classifier(F.normalize(pooled, dim=1))
 
-
 @torch.no_grad()
-def evaluate(model, loader, device *, show_agent_metrcs=False):
+def evaluate(model, loader, device, *, show_agent_metrics=False):
     model.eval()
     targets = []
     predictions = []
@@ -57,10 +56,9 @@ def evaluate(model, loader, device *, show_agent_metrcs=False):
         targets.append(labels)
         predictions.append(logits.argmax(dim=1).cpu())
 
-    return f1_metrics(
-        y_true = torch.cat(targets).numpy()
-        y_pred = torch.cat(predictions).numpy()
-        metrics = f1_metrics(y_true, y_pred)
+    y_true = torch.cat(targets).numpy()
+    y_pred = torch.cat(predictions).numpy()
+    metrics = f1_metrics(y_true, y_pred)
 
     if show_agent_metrics:
         actual_counts = np.bincount(y_true, minlength=len(AGENTS))
@@ -75,8 +73,6 @@ def evaluate(model, loader, device *, show_agent_metrcs=False):
             )
 
     return metrics
-    )
-
 
 def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_lr=None):
     model.backbone.requires_grad_(False)

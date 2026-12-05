@@ -1,10 +1,8 @@
-# scripts/finetune_codebert.py
-#
 # 1 foldで学習と検証
-# python scripts/finetune_codebert.py
+# python scripts/fine_tuning.py
 #
 # 全5 foldで学習・検証・テスト
-# python scripts/finetune_codebert.py --evaluate
+# python scripts/fine_tuning.py --evaluate
 
 import argparse
 from copy import deepcopy
@@ -45,20 +43,26 @@ class CodeBERTClassifier(nn.Module):
         pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
         return self.classifier(F.normalize(pooled, dim=1))
 
+
 @torch.no_grad()
 def evaluate(model, loader, device, *, show_agent_metrics=False):
     model.eval()
     targets = []
     predictions = []
+    loss_sum = torch.zeros((), device=device)
 
     for input_ids, attention_mask, labels in loader:
         logits = model(input_ids.to(device), attention_mask.to(device))
+        loss_sum += F.cross_entropy(
+            logits, labels.to(device), reduction="sum"
+        )
         targets.append(labels)
         predictions.append(logits.argmax(dim=1).cpu())
 
     y_true = torch.cat(targets).numpy()
     y_pred = torch.cat(predictions).numpy()
     metrics = f1_metrics(y_true, y_pred)
+    metrics["loss"] = loss_sum.item() / len(y_true)
 
     if show_agent_metrics:
         actual_counts = np.bincount(y_true, minlength=len(AGENTS))
@@ -74,9 +78,12 @@ def evaluate(model, loader, device, *, show_agent_metrics=False):
 
     return metrics
 
+
 def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_lr=None):
     model.backbone.requires_grad_(False)
-    parameter_groups = [{"params": model.classifier.parameters(), "lr": head_lr}]
+    parameter_groups = [
+        {"params": model.classifier.parameters(), "lr": head_lr}
+    ]
 
     if encoder_lr is not None:
         last_two_layers = model.backbone.encoder.layer[-2:]
@@ -101,6 +108,7 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
     best_f1 = float("-inf")
     best_weights = {}
     epochs_without_improvement = 0
+    history = []
 
     for epoch in range(1, 6):
         model.train()
@@ -108,16 +116,37 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
         # 両条件でCodeBERTのドロップアウトを無効にする。
         # 重みを更新する層はrequires_gradで指定する。
         model.backbone.eval()
+        train_loss_sum = torch.zeros((), device=device)
 
         for input_ids, attention_mask, labels in train_loader:
+            labels = labels.to(device)
             optimizer.zero_grad(set_to_none=True)
             logits = model(input_ids.to(device), attention_mask.to(device))
-            loss = F.cross_entropy(logits, labels.to(device))
+            loss = F.cross_entropy(logits, labels)
+
+            # 記録用lossはPRごとに足し、エポック終了時に平均する。
+            train_loss_sum += F.cross_entropy(
+                logits.detach(), labels, reduction="sum"
+            )
+
             loss.backward()
             optimizer.step()
 
-        val_f1 = evaluate(model, val_loader, device)["macro_f1"]
-        print(f"  epoch {epoch} | validation macro-F1 {val_f1:.4f}")
+        train_loss = train_loss_sum.item() / len(train_data)
+        val_metrics = evaluate(model, val_loader, device)
+        val_loss = val_metrics["loss"]
+        val_f1 = val_metrics["macro_f1"]
+
+        history.append({
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "val_macro_f1": val_f1,
+        })
+        print(
+            f"  epoch {epoch} | train loss {train_loss:.4f} "
+            f"| val loss {val_loss:.4f} | val macro-F1 {val_f1:.4f}"
+        )
 
         if val_f1 > best_f1:
             best_f1 = val_f1
@@ -136,7 +165,7 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
         for name, parameter in trainable.items():
             parameter.copy_(best_weights[name])
 
-    return best_f1
+    return best_f1, history
 
 
 def main():
@@ -167,6 +196,7 @@ def main():
     )
 
     fold_deltas = []
+    history_rows = []
     run_splits = splits if args.evaluate else splits[:1]
 
     for fold_idx, (outer_train, outer_test) in enumerate(run_splits):
@@ -184,7 +214,13 @@ def main():
         model = CodeBERTClassifier(model_id, revision).to(device)
 
         print("第1段階 | 分類器だけを学習")
-        fit(model, train_data, val_loader, device, args.batch_size, head_lr=3e-4)
+        _, warmup_history = fit(
+            model, train_data, val_loader, device, args.batch_size, head_lr=3e-4
+        )
+        history_rows.extend(
+            {"fold": fold_idx + 1, "condition": "Warm-up", **row}
+            for row in warmup_history
+        )
         initial_head = deepcopy(model.classifier.state_dict())
 
         if args.evaluate:
@@ -197,7 +233,8 @@ def main():
             # AとBは第1段階で選んだ同じ分類器から始める。
             model.classifier.load_state_dict(initial_head)
             print(f"第2段階 | {name}")
-            best_val = fit(
+
+            best_val, history = fit(
                 model,
                 train_data,
                 val_loader,
@@ -206,6 +243,13 @@ def main():
                 head_lr=1e-4,
                 encoder_lr=encoder_lr,
             )
+
+            condition = "A frozen" if encoder_lr is None else "B last 2 layers"
+            history_rows.extend(
+                {"fold": fold_idx + 1, "condition": condition, **row}
+                for row in history
+            )
+
             print(f"  best validation macro-F1 {best_val:.4f}")
             print(f"  Validation metrics by agent | {name}")
             evaluate(model, val_loader, device, show_agent_metrics=True)
@@ -221,6 +265,9 @@ def main():
             )
             fold_deltas.append(delta)
             print(f"  test macro-F1差（B − A）{delta:+.4f}")
+
+    pd.DataFrame(history_rows).to_csv("learning_curves.csv", index=False)
+    print("Saved learning_curves.csv")
 
     if fold_deltas:
         print(f"\n5 foldの平均macro-F1差（B − A）{np.mean(fold_deltas):+.4f}")

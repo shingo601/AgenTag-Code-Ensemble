@@ -109,8 +109,8 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
     best_weights = {}
     epochs_without_improvement = 0
     history = []
-
-    for epoch in range(1, 6):
+#エポック数の調整
+    for epoch in range(1, 10):
         model.train()
 
         # 両条件でCodeBERTのドロップアウトを無効にする。

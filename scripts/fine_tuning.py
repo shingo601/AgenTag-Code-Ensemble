@@ -47,7 +47,7 @@ class CodeBERTClassifier(nn.Module):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device):
+def evaluate(model, loader, device *, show_agent_metrcs=False):
     model.eval()
     targets = []
     predictions = []
@@ -58,8 +58,23 @@ def evaluate(model, loader, device):
         predictions.append(logits.argmax(dim=1).cpu())
 
     return f1_metrics(
-        torch.cat(targets).numpy(),
-        torch.cat(predictions).numpy(),
+        y_true = torch.cat(targets).numpy()
+        y_pred = torch.cat(predictions).numpy()
+        metrics = f1_metrics(y_true, y_pred)
+
+    if show_agent_metrics:
+        actual_counts = np.bincount(y_true, minlength=len(AGENTS))
+        predicted_counts = np.bincount(y_pred, minlength=len(AGENTS))
+
+        print(f"  {'Agent':<16} {'Actual':>7} {'Predicted':>10} {'F1':>7}")
+        for class_id, agent in enumerate(AGENTS):
+            agent_f1 = metrics[f"f1_{agent}"]
+            print(
+                f"  {agent:<16} {actual_counts[class_id]:>7}"
+                f" {predicted_counts[class_id]:>10} {agent_f1:>7.4f}"
+            )
+
+    return metrics
     )
 
 
@@ -196,6 +211,8 @@ def main():
                 encoder_lr=encoder_lr,
             )
             print(f"  best validation macro-F1 {best_val:.4f}")
+            print(f"  Validation metrics by agent | {name}")
+            evaluate(model, val_loader, device, show_agent_metrics=True)
 
             if args.evaluate:
                 test_scores[name] = evaluate(model, test_loader, device)

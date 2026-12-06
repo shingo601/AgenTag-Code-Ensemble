@@ -1,6 +1,9 @@
 # 1 foldで学習と検証
 # python scripts/fine_tuning.py
 #
+# 第2段階Bにクラス重みを適用
+# python scripts/fine_tuning.py --weighted-b
+#
 # 全5 foldで学習・検証・テスト
 # python scripts/fine_tuning.py --evaluate
 
@@ -79,7 +82,10 @@ def evaluate(model, loader, device, *, show_agent_metrics=False):
     return metrics
 
 
-def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_lr=None):
+def fit(
+    model, train_data, val_loader, device, batch_size,
+    *, head_lr, encoder_lr=None, class_weights=None,
+):
     model.backbone.requires_grad_(False)
     parameter_groups = [
         {"params": model.classifier.parameters(), "lr": head_lr}
@@ -109,8 +115,9 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
     best_weights = {}
     epochs_without_improvement = 0
     history = []
-#エポック数の調整
-    for epoch in range(1, 10):
+
+    # 各段階を最大9エポック学習する。
+    for epoch in range(1, 11):
         model.train()
 
         # 両条件でCodeBERTのドロップアウトを無効にする。
@@ -122,9 +129,11 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
             labels = labels.to(device)
             optimizer.zero_grad(set_to_none=True)
             logits = model(input_ids.to(device), attention_mask.to(device))
-            loss = F.cross_entropy(logits, labels)
 
-            # 記録用lossはPRごとに足し、エポック終了時に平均する。
+            # 逆伝播に使う損失。class_weightsがNoneなら通常の損失。
+            loss = F.cross_entropy(logits, labels, weight=class_weights)
+
+            # 学習曲線は重みなしのlossを共通尺度として記録する。
             train_loss_sum += F.cross_entropy(
                 logits.detach(), labels, reduction="sum"
             )
@@ -150,7 +159,7 @@ def fit(model, train_data, val_loader, device, batch_size, *, head_lr, encoder_l
 
         if val_f1 > best_f1:
             best_f1 = val_f1
-            # 検証スコアが最良だった時点の重みをCPUメモリに保存する。
+            # 検証macro-F1が最良だった時点の重みをCPUメモリに保存する。
             best_weights = {
                 name: parameter.detach().cpu().clone()
                 for name, parameter in trainable.items()
@@ -172,6 +181,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--weighted-b", action="store_true")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -205,6 +215,16 @@ def main():
         # 訓練側の4組のうち1組を検証に使う。残り3組で学習する。
         val_idx = splits[(fold_idx + 1) % len(splits)][1]
         train_idx = np.setdiff1d(outer_train, val_idx)
+
+        b_class_weights = None
+        if args.weighted_b:
+            counts = np.bincount(y[train_idx], minlength=len(AGENTS))
+            b_class_weights = torch.as_tensor(
+                np.sqrt(counts.max() / counts),
+                dtype=torch.float32,
+                device=device,
+            )
+
         train_data = Subset(dataset, train_idx.tolist())
         val_loader = DataLoader(
             Subset(dataset, val_idx.tolist()), batch_size=args.batch_size
@@ -229,10 +249,20 @@ def main():
             )
 
         test_scores = {}
-        for name, encoder_lr in (("A 固定", None), ("B 末尾2層を更新", 1e-5)):
+        for name, encoder_lr, class_weights in (
+            ("A 固定", None, None),
+            ("B 末尾2層を更新", 1e-5, b_class_weights),
+        ):
             # AとBは第1段階で選んだ同じ分類器から始める。
             model.classifier.load_state_dict(initial_head)
             print(f"第2段階 | {name}")
+
+            if class_weights is not None:
+                weights_by_agent = {
+                    agent: round(weight, 3)
+                    for agent, weight in zip(AGENTS, class_weights.tolist())
+                }
+                print(f"  Class weights {weights_by_agent}")
 
             best_val, history = fit(
                 model,
@@ -242,9 +272,13 @@ def main():
                 args.batch_size,
                 head_lr=1e-4,
                 encoder_lr=encoder_lr,
+                class_weights=class_weights,
             )
 
             condition = "A frozen" if encoder_lr is None else "B last 2 layers"
+            if class_weights is not None:
+                condition += " weighted"
+
             history_rows.extend(
                 {"fold": fold_idx + 1, "condition": condition, **row}
                 for row in history

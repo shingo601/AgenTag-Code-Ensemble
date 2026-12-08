@@ -1,0 +1,15 @@
+{
+  "max_per_agent": 2500,
+  "n_splits": 5,
+  "batch_size": 8,
+  "max_epochs": 10,
+  "patience": 2,
+  "warmup_head_lr": 0.0003,
+  "finetune_head_lr": 0.0001,
+  "finetune_encoder_lr": 0.00001,
+  "unfreeze_layers": 4,
+  "output_csv": "results/exp_4layers_weighted.csv",
+  "evaluate_all_folds": false,
+  "use_weighted_b": true,
+  "seed": 42
+}

@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
+configs/local_*.json
 
 # Generated files and other large datasets are ignored.
 # The ensemble's three required inputs are exceptions below.

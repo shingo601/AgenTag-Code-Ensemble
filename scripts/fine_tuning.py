@@ -9,11 +9,16 @@
 #
 # 条件Bで末尾4層を更新し、各段階を最大6エポック学習
 # python scripts/fine_tuning.py --unfreeze-layers 4 --max-epochs 6
+#
+# JSONの実験設定を読み込み、エポック上限を上書き
+# python scripts/fine_tuning.py --config configs/exp_4layers_weighted.json --max-epochs 3
 
 import argparse
+import json
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from math import isfinite
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -377,8 +382,13 @@ def run(config: ExperimentConfig):
 
 def parse_args():
     parser = argparse.ArgumentParser(argument_default=argparse.SUPPRESS)
-    parser.add_argument("--evaluate", dest="evaluate_all_folds", action="store_true")
-    parser.add_argument("--weighted-b", dest="use_weighted_b", action="store_true")
+    parser.add_argument("--config", type=Path, help="Path to an experiment JSON file")
+    parser.add_argument(
+        "--evaluate", dest="evaluate_all_folds", action=argparse.BooleanOptionalAction
+    )
+    parser.add_argument(
+        "--weighted-b", dest="use_weighted_b", action=argparse.BooleanOptionalAction
+    )
     parser.add_argument("--max-per-agent", type=int, help="Maximum PRs sampled per agent")
     parser.add_argument("--n-splits", type=int, help="Number of repository folds (minimum 3)")
     parser.add_argument("--batch-size", type=int)
@@ -402,9 +412,34 @@ def parse_args():
     )
     parser.add_argument("--output-csv", help="Path for the learning curves CSV")
     parser.add_argument("--seed", type=int, help="Seed for model initialization and training batch order")
-    args = parser.parse_args()
+    cli_values = vars(parser.parse_args())
+    config_path = cli_values.pop("config", None)
+    file_values = {}
+
+    if config_path is not None:
+        try:
+            file_values = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            parser.error(f"Could not read {config_path} ({error})")
+        if not isinstance(file_values, dict):
+            parser.error("The config file must contain a JSON object.")
+
+    values = {**file_values, **cli_values}
+    field_types = {
+        item.name: item.type
+        for item in fields(ExperimentConfig)
+        if item.init and item.name != "device"
+    }
+    for name, value in values.items():
+        if name not in field_types:
+            parser.error(f"Unknown config key {name!r}")
+        expected = field_types[name]
+        accepted_types = (int, float) if expected is float else (expected,)
+        if type(value) not in accepted_types:
+            parser.error(f"Invalid value for {name!r} (expected {expected.__name__})")
+
     try:
-        return ExperimentConfig(**vars(args))
+        return ExperimentConfig(**values)
     except ValueError as error:
         parser.error(str(error))
 
